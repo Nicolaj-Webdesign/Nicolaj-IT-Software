@@ -5,10 +5,8 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"image"
 	"runtime"
 	"sync"
 	"syscall"
@@ -245,16 +243,16 @@ type iconInfo struct {
 	Color    uintptr
 }
 
+// gdiCapturer nimmt einen Bereich des Bildschirms per GDI auf (BitBlt). Bei eingeschalteter
+// Desktop-Komposition (ab Windows 8 immer) ohne CAPTUREBLT: sonst flackert am PC der Mauszeiger,
+// und transparente Fenster sind trotzdem im Bild.
 type gdiCapturer struct {
-	mu          sync.Mutex
-	vx, vy      int32
-	w, h        int32
-	screenDC    uintptr
-	memDC       uintptr
-	bmp         uintptr
-	cur, prev   []byte
-	rgba        *image.RGBA
-	lastQuality string
+	mu       sync.Mutex
+	w, h     int32
+	screenDC uintptr
+	memDC    uintptr
+	bmp      uintptr
+	bltFlags uintptr
 }
 
 var screenGeom struct {
@@ -262,41 +260,94 @@ var screenGeom struct {
 	vx, vy, w, h int32
 }
 
+var (
+	dwmapi                      = syscall.NewLazyDLL("dwmapi.dll")
+	procDwmIsCompositionEnabled = dwmapi.NewProc("DwmIsCompositionEnabled")
+	procEnumDisplayMonitors     = user32.NewProc("EnumDisplayMonitors")
+	procGetMonitorInfoW         = user32.NewProc("GetMonitorInfoW")
+	procEnumDisplayDevicesW     = user32.NewProc("EnumDisplayDevicesW")
+	monitorEnumMu               sync.Mutex
+	monitorEnumList             []monitorInfo
+	monitorEnumCB               uintptr
+)
+
 func newCapturer() (Capturer, error) {
-	c := &gdiCapturer{}
-	if err := c.setup(); err != nil {
-		return nil, err
+	c := &gdiCapturer{bltFlags: srcCopy | captureBlt}
+	var on int32
+	if procDwmIsCompositionEnabled.Find() == nil {
+		if r, _, _ := procDwmIsCompositionEnabled.Call(uintptr(unsafe.Pointer(&on))); r == 0 && on != 0 {
+			c.bltFlags = srcCopy
+		}
+	}
+	c.screenDC, _, _ = procGetDC.Call(0)
+	if c.screenDC == 0 {
+		return nil, errors.New("Kein Zugriff auf den Bildschirm (GetDC)")
+	}
+	c.memDC, _, _ = procCreateCompatibleDC.Call(c.screenDC)
+	if c.memDC == 0 {
+		c.Close()
+		return nil, errors.New("Speicher für Bildschirmaufnahme nicht verfügbar")
 	}
 	return c, nil
 }
 
-func (c *gdiCapturer) setup() error {
-	c.vx, c.vy = metric(smXVirtualScreen), metric(smYVirtualScreen)
-	c.w, c.h = metric(smCXVirtualScreen), metric(smCYVirtualScreen)
-	if c.w <= 0 || c.h <= 0 {
-		return errors.New("Bildschirmgröße nicht ermittelbar")
-	}
-	screenGeom.Lock()
-	screenGeom.vx, screenGeom.vy, screenGeom.w, screenGeom.h = c.vx, c.vy, c.w, c.h
-	screenGeom.Unlock()
-	c.screenDC, _, _ = procGetDC.Call(0)
-	if c.screenDC == 0 {
-		return errors.New("Kein Zugriff auf den Bildschirm (GetDC)")
-	}
-	c.memDC, _, _ = procCreateCompatibleDC.Call(c.screenDC)
-	c.bmp, _, _ = procCreateCompatibleBitmap.Call(c.screenDC, uintptr(c.w), uintptr(c.h))
-	if c.memDC == 0 || c.bmp == 0 {
-		c.release()
-		return errors.New("Speicher für Bildschirmaufnahme nicht verfügbar")
-	}
-	n := int(c.w) * int(c.h) * 4
-	c.cur, c.prev = make([]byte, n), make([]byte, n)
-	c.rgba = image.NewRGBA(image.Rect(0, 0, int(c.w), int(c.h)))
-	c.lastQuality = ""
-	return nil
+type monitorInfoEx struct {
+	Size    uint32
+	Monitor rect
+	Work    rect
+	Flags   uint32
+	Device  [32]uint16
 }
 
-func (c *gdiCapturer) release() {
+type displayDevice struct {
+	Cb           uint32
+	DeviceName   [32]uint16
+	DeviceString [128]uint16
+	StateFlags   uint32
+	DeviceID     [128]uint16
+	DeviceKey    [128]uint16
+}
+
+// Monitors listet die Bildschirme von links nach rechts.
+func (c *gdiCapturer) Monitors() []monitorInfo {
+	monitorEnumMu.Lock()
+	defer monitorEnumMu.Unlock()
+	if monitorEnumCB == 0 { // Rückruf nur einmal anlegen (Windows begrenzt die Anzahl)
+		monitorEnumCB = syscall.NewCallback(func(hMon, hdc, lprc, lparam uintptr) uintptr {
+			mi := monitorInfoEx{Size: uint32(unsafe.Sizeof(monitorInfoEx{}))}
+			if r, _, _ := procGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi))); r != 0 {
+				dev := syscall.UTF16ToString(mi.Device[:])
+				m := monitorInfo{ID: dev, X: int(mi.Monitor.Left), Y: int(mi.Monitor.Top),
+					W: int(mi.Monitor.Right - mi.Monitor.Left), H: int(mi.Monitor.Bottom - mi.Monitor.Top), Primary: mi.Flags&1 != 0}
+				dd := displayDevice{Cb: uint32(unsafe.Sizeof(displayDevice{}))}
+				if r, _, _ := procEnumDisplayDevicesW.Call(uintptr(unsafe.Pointer(utf16Ptr(dev))), 0, uintptr(unsafe.Pointer(&dd)), 0); r != 0 {
+					m.Name = monitorName(syscall.UTF16ToString(dd.DeviceString[:]))
+				}
+				if m.W > 0 && m.H > 0 {
+					monitorEnumList = append(monitorEnumList, m)
+				}
+			}
+			return 1
+		})
+	}
+	monitorEnumList = nil
+	procEnumDisplayMonitors.Call(0, 0, monitorEnumCB, 0)
+	return sortMonitors(append([]monitorInfo(nil), monitorEnumList...))
+}
+
+func (c *gdiCapturer) Virtual() screenArea {
+	return screenArea{int(metric(smXVirtualScreen)), int(metric(smYVirtualScreen)), int(metric(smCXVirtualScreen)), int(metric(smCYVirtualScreen))}
+}
+
+func (c *gdiCapturer) SetInputArea(a screenArea) {
+	screenGeom.Lock()
+	screenGeom.vx, screenGeom.vy, screenGeom.w, screenGeom.h = int32(a.X), int32(a.Y), int32(a.W), int32(a.H)
+	screenGeom.Unlock()
+}
+
+func (c *gdiCapturer) Close() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.bmp != 0 {
 		procDeleteObject.Call(c.bmp)
 		c.bmp = 0
@@ -311,56 +362,44 @@ func (c *gdiCapturer) release() {
 	}
 }
 
-func (c *gdiCapturer) Size() (int, int) { return int(c.w), int(c.h) }
-
-func (c *gdiCapturer) Close() {
+func (c *gdiCapturer) Grab(a screenArea, dst []byte) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.release()
-}
-
-func (c *gdiCapturer) Capture(quality string, force bool) ([]byte, int, int, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	// Auflösung geändert (Monitor angesteckt, Skalierung geändert)?
-	if metric(smCXVirtualScreen) != c.w || metric(smCYVirtualScreen) != c.h ||
-		metric(smXVirtualScreen) != c.vx || metric(smYVirtualScreen) != c.vy {
-		c.release()
-		if err := c.setup(); err != nil {
-			return nil, 0, 0, err
+	if a.W <= 0 || a.H <= 0 || len(dst) < a.W*a.H*4 || c.memDC == 0 {
+		return errors.New("ungültiger Bereich")
+	}
+	if c.bmp == 0 || c.w != int32(a.W) || c.h != int32(a.H) {
+		if c.bmp != 0 {
+			procDeleteObject.Call(c.bmp)
 		}
-		force = true
+		c.bmp, _, _ = procCreateCompatibleBitmap.Call(c.screenDC, uintptr(a.W), uintptr(a.H))
+		if c.bmp == 0 {
+			return errors.New("Speicher für Bildschirmaufnahme nicht verfügbar")
+		}
+		c.w, c.h = int32(a.W), int32(a.H)
 	}
 	old, _, _ := procSelectObject.Call(c.memDC, c.bmp)
-	r, _, err := procBitBlt.Call(c.memDC, 0, 0, uintptr(c.w), uintptr(c.h), c.screenDC,
-		uintptr(c.vx), uintptr(c.vy), srcCopy|captureBlt)
+	r, _, err := procBitBlt.Call(c.memDC, 0, 0, uintptr(a.W), uintptr(a.H), c.screenDC,
+		uintptr(int32(a.X)), uintptr(int32(a.Y)), c.bltFlags)
 	if r == 0 {
 		procSelectObject.Call(c.memDC, old)
-		return nil, 0, 0, errors.New("Aufnahme nicht möglich (gesperrter Bildschirm oder UAC-Abfrage?): " + err.Error())
+		return errors.New("Aufnahme nicht möglich (gesperrter Bildschirm oder UAC-Abfrage?): " + err.Error())
 	}
-	c.drawCursor()
+	c.drawCursor(a)
 	procSelectObject.Call(c.memDC, old) // Bitmap für GetDIBits aus dem DC lösen
-
 	bi := bitmapInfo{Header: bitmapInfoHeader{
 		Size: uint32(unsafe.Sizeof(bitmapInfoHeader{})), Width: c.w, Height: -c.h, // negativ = von oben nach unten
 		Planes: 1, BitCount: 32, Compression: 0,
 	}}
 	lines, _, _ := procGetDIBits.Call(c.memDC, c.bmp, 0, uintptr(c.h),
-		uintptr(unsafe.Pointer(&c.cur[0])), uintptr(unsafe.Pointer(&bi)), 0)
+		uintptr(unsafe.Pointer(&dst[0])), uintptr(unsafe.Pointer(&bi)), 0)
 	if lines == 0 {
-		return nil, 0, 0, errors.New("Bilddaten konnten nicht gelesen werden")
+		return errors.New("Bilddaten konnten nicht gelesen werden")
 	}
-	changed := !bytes.Equal(c.cur, c.prev)
-	if !changed && !force && quality == c.lastQuality {
-		return nil, int(c.w), int(c.h), nil
-	}
-	c.cur, c.prev = c.prev, c.cur
-	c.lastQuality = quality
-	bgraToRGBA(c.prev, c.rgba)
-	return encodeFrame(c.rgba, quality), int(c.w), int(c.h), nil
+	return nil
 }
 
-func (c *gdiCapturer) drawCursor() {
+func (c *gdiCapturer) drawCursor(a screenArea) {
 	ci := cursorInfo{Size: uint32(unsafe.Sizeof(cursorInfo{}))}
 	if r, _, _ := procGetCursorInfo.Call(uintptr(unsafe.Pointer(&ci))); r == 0 || ci.Flags&1 == 0 || ci.Cursor == 0 {
 		return
@@ -376,8 +415,11 @@ func (c *gdiCapturer) drawCursor() {
 			procDeleteObject.Call(ii.Color)
 		}
 	}
-	x := ci.ScreenX - c.vx - hx
-	y := ci.ScreenY - c.vy - hy
+	x := ci.ScreenX - int32(a.X) - hx
+	y := ci.ScreenY - int32(a.Y) - hy
+	if x < -64 || y < -64 || x > int32(a.W) || y > int32(a.H) {
+		return // Zeiger auf einem anderen Bildschirm
+	}
 	procDrawIconEx.Call(c.memDC, uintptr(x), uintptr(y), ci.Cursor, 0, 0, 0, 0, 3) // DI_NORMAL
 }
 

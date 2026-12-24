@@ -1374,25 +1374,30 @@ class ScreenTab {
     this.el = el;
     el.innerHTML = `<div class="screen-bar">
         <button class="btn primary" id="conn">${icon('play')} Verbinden</button>
-        <select class="input" id="q" title="Bildqualität"><option value="high">Hohe Qualität</option><option value="medium" selected>Ausgewogen</option><option value="low">Langsame Leitung</option></select>
+        <select class="input" id="q" title="Bildqualität"><option value="high">Beste Qualität</option><option value="medium">Ausgewogen</option><option value="low">Langsame Leitung</option></select>
+        <select class="input" id="mon" title="Welcher Bildschirm übertragen wird" hidden></select>
         <button class="btn" id="fit" title="Größe umschalten">${icon('monitor')} <span>Anpassen</span></button>
         <button class="btn" id="fs" title="Vollbild">${icon('expand')} Vollbild</button>
         <details class="menu"><summary class="btn">${icon('keyboard')} Tasten</summary>
           <div class="menu-pop keys-pop">${SPECIAL_KEYS.map(([l, k], i) => `<button type="button" data-k="${i}">${esc(l)}<kbd>${esc(k)}</kbd></button>`).join('')}
             <hr><button type="button" disabled title="Diese Kombination fängt Windows aus Sicherheitsgründen ab.">Strg+Alt+Entf<kbd>nicht möglich</kbd></button></div></details>
+        <span class="screen-stat faint small" id="stat" hidden></span>
         <span class="spacer"></span>
         <form class="input-group" id="txt" style="min-width:min(320px,100%)"><input class="input" name="t" placeholder="Text an den PC senden (z. B. Passwort)" autocomplete="off"><button class="btn">Tippen</button></form>
       </div>
       <div class="viewer fit" id="viewer" tabindex="0">
-        <img id="img" alt="" draggable="false" hidden>
+        <canvas id="cv" width="16" height="9" hidden></canvas>
         <div class="overlay" id="ovl"></div>
         <div class="kbd-hint" id="hint" hidden>Tastatur wird an den PC gesendet</div>
       </div>
       <p class="small faint" style="margin-top:10px">Klick ins Bild, um Maus und Tastatur zu steuern. Die Person am PC sieht währenddessen oben eine Hinweisleiste und kann jederzeit trennen.</p>`;
-    this.img = $('#img', el);
+    this.cv = $('#cv', el);
+    this.ctx = this.cv.getContext('2d', { alpha: false, desynchronized: true });
     this.viewer = $('#viewer', el);
+    $('#q', el).value = this.pref('q') || 'medium';
     $('#conn', el).onclick = () => (this.session ? this.stop() : this.start());
-    $('#q', el).onchange = () => this.setQuality();
+    $('#q', el).onchange = () => { this.pref('q', $('#q', el).value); this.setQuality(); };
+    $('#mon', el).onchange = () => this.setMonitor($('#mon', el).value);
     $('#fit', el).onclick = () => { this.fit = !this.fit; this.viewer.classList.toggle('fit', this.fit); this.viewer.classList.toggle('native', !this.fit); $('#fit span', el).textContent = this.fit ? 'Anpassen' : 'Originalgröße'; };
     $('#fs', el).onclick = () => (document.fullscreenElement ? document.exitFullscreen() : this.viewer.requestFullscreen?.());
     $('.keys-pop', el).onclick = (e) => {
@@ -1413,9 +1418,15 @@ class ScreenTab {
     if (this.session) this.attach(); // laufende Sitzung weiter anzeigen – neue nur per Klick auf „Verbinden“
   }
   active() { return this.session && this.session.state === 'active'; }
+  // Einstellungen pro Gerät merken (Qualität, Bildschirm)
+  pref(k, v) {
+    const key = `nrmm-screen-${k}-${this.v.id}`;
+    try { if (v === undefined) return localStorage.getItem(key); localStorage.setItem(key, v); } catch { return null; }
+    return v;
+  }
   async start() {
     try {
-      this.session = await api('POST', `/api/devices/${this.v.id}/screen/start`, { quality: $('#q', this.el).value });
+      this.session = await api('POST', `/api/devices/${this.v.id}/screen/start`, { quality: $('#q', this.el).value, monitor: this.pref('mon') || '' });
       this.attach();
     } catch (e) { this.message = e.message; }
     this.draw();
@@ -1428,31 +1439,133 @@ class ScreenTab {
     this.draw();
   }
   attach() {
-    if (!this.session) return;
-    if (this.img.dataset.sid !== this.session.id) {
-      this.img.dataset.sid = this.session.id;
-      this.img.src = `/api/devices/${this.v.id}/screen/stream?session=${this.session.id}&t=${Date.now()}`;
-    }
+    this.drawMonitors();
+    if (!this.session || this.liveSid === this.session.id) return;
+    this.liveSid = this.session.id;
+    this.runStream(this.session.id);
   }
   detach() {
-    this.img.removeAttribute('src');
-    delete this.img.dataset.sid;
+    this.liveSid = null;
+    this.abort?.abort();
+    this.haveKey = false;
+    this.cv.hidden = true;
+    $('#stat', this.el).hidden = true;
+    clearInterval(this.statT);
     this.releaseKeys();
   }
   setQuality() {
     if (!this.session) return;
     api('POST', `/api/devices/${this.v.id}/screen/config`, { sessionId: this.session.id, quality: $('#q', this.el).value }).catch(() => {});
   }
+  setMonitor(id) {
+    this.pref('mon', id);
+    if (!this.session) return;
+    api('POST', `/api/devices/${this.v.id}/screen/config`, { sessionId: this.session.id, monitor: id }).catch((e) => toast('Bildschirm wechseln ging nicht', 'error', e.message));
+  }
+  drawMonitors() {
+    const sel = $('#mon', this.el), mons = this.session?.monitors || [];
+    sel.hidden = mons.length < 2;
+    if (sel.hidden) return;
+    const html = mons.map((m, i) => `<option value="${esc(m.id)}">Bildschirm ${i + 1}${m.primary ? ' (Haupt)' : ''}${m.name ? ' – ' + esc(m.name) : ''} · ${m.w}×${m.h}</option>`).join('')
+      + '<option value="all">Alle Bildschirme</option>';
+    if (sel.dataset.html !== html) { sel.innerHTML = html; sel.dataset.html = html; }
+    if (this.session.monitor) sel.value = this.session.monitor;
+  }
+
+  // --- Bildübertragung: Pakete lesen und auf die Leinwand zeichnen ---
+  async runStream(sid) {
+    this.abort?.abort();
+    const ctrl = new AbortController();
+    this.abort = ctrl;
+    this.stats = { bytes: 0, frames: 0 };
+    clearInterval(this.statT);
+    this.statT = setInterval(() => this.showStats(), 1000);
+    while (this.liveSid === sid && !ctrl.signal.aborted) {
+      try {
+        const r = await fetch(`/api/devices/${this.v.id}/screen/live?session=${encodeURIComponent(sid)}`, { signal: ctrl.signal, cache: 'no-store', credentials: 'same-origin' });
+        if (r.status === 404 || r.status === 401) return;
+        if (!r.ok || !r.body) throw new Error(`HTTP ${r.status}`);
+        this.haveKey = false;
+        await this.readPackets(r.body.getReader(), sid);
+      } catch { if (ctrl.signal.aborted) return; }
+      if (this.liveSid !== sid) return;
+      await new Promise((res) => setTimeout(res, 800)); // Verbindung kurz weg: neu verbinden
+    }
+  }
+  async readPackets(reader, sid) {
+    let chunks = [], have = 0;
+    const take = (n) => {
+      const out = new Uint8Array(n);
+      for (let o = 0; o < n;) {
+        const c = chunks[0], k = Math.min(c.length, n - o);
+        out.set(c.subarray(0, k), o);
+        o += k;
+        if (k === c.length) chunks.shift(); else chunks[0] = c.subarray(k);
+      }
+      have -= n;
+      return out;
+    };
+    const peekLen = () => {
+      const b = new Uint8Array(4);
+      for (let o = 0, i = 0; o < 4; i++) { const c = chunks[i], k = Math.min(c.length, 4 - o); b.set(c.subarray(0, k), o); o += k; }
+      return new DataView(b.buffer).getUint32(0, true);
+    };
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done || this.liveSid !== sid) return;
+      chunks.push(value);
+      have += value.length;
+      while (have >= 4) {
+        const n = peekLen();
+        if (have < 4 + n) break;
+        take(4);
+        if (n) await this.applyPacket(take(n));
+        if (this.liveSid !== sid) { reader.cancel().catch(() => {}); return; }
+      }
+    }
+  }
+  async applyPacket(p) {
+    if (p.length < 16 || p[0] !== 78 || p[1] !== 82 || p[2] !== 70 || p[3] !== 49) return; // "NRF1"
+    const dv = new DataView(p.buffer, p.byteOffset, p.byteLength);
+    const key = p[4] & 1, w = dv.getUint16(6, true), h = dv.getUint16(8, true), n = dv.getUint16(10, true);
+    if (!key && !this.haveKey) return; // erst ab einem Vollbild
+    const rects = [];
+    for (let i = 0, off = 16; i < n && off + 16 <= p.length; i++) {
+      const len = dv.getUint32(off + 12, true);
+      rects.push({ x: dv.getUint16(off, true), y: dv.getUint16(off + 2, true), blob: new Blob([p.subarray(off + 16, off + 16 + len)], { type: 'image/jpeg' }) });
+      off += 16 + len;
+    }
+    const bmps = await Promise.all(rects.map((r) => createImageBitmap(r.blob).catch(() => null)));
+    if (key) {
+      if (this.cv.width !== w || this.cv.height !== h) { this.cv.width = w; this.cv.height = h; }
+      if (!this.haveKey) { this.haveKey = true; this.cv.hidden = false; this.draw(); }
+    }
+    rects.forEach((r, i) => { if (bmps[i]) { this.ctx.drawImage(bmps[i], r.x, r.y); bmps[i].close(); } });
+    this.stats.bytes += p.length;
+    if (!(p[4] & 2)) this.stats.frames++;
+  }
+  showStats() {
+    const el = $('#stat', this.el);
+    if (!el || !this.stats) return;
+    const { bytes, frames } = this.stats;
+    this.stats = { bytes: 0, frames: 0 };
+    el.hidden = !this.haveKey;
+    const rate = bytes >= 1 << 20 ? `${(bytes / 1048576).toFixed(1).replace('.', ',')} MB/s` : `${Math.round(bytes / 1024)} KB/s`;
+    el.textContent = `${frames} Bilder/s · ${rate} · ${this.cv.width}×${this.cv.height}`;
+    el.title = 'Bilder pro Sekunde zählen nur, wenn sich am PC etwas bewegt – ein ruhiger Bildschirm braucht fast keine Daten.';
+  }
   draw() {
     const ovl = $('#ovl', this.el), btn = $('#conn', this.el), d = this.v.dev;
     btn.innerHTML = this.session ? `${icon('stop')} Trennen` : `${icon('play')} Verbinden`;
     btn.className = this.session ? 'btn danger' : 'btn primary';
     btn.disabled = !this.session && !d.screenOnline;
-    const show = this.active();
-    this.img.hidden = !show && !this.session;
+    const show = this.active() && this.haveKey;
+    this.cv.hidden = !show;
     if (show) { ovl.hidden = true; return; }
     ovl.hidden = false;
-    if (this.session) {
+    if (this.active()) {
+      ovl.innerHTML = '<div><div class="spin" style="margin:0 auto 14px;width:28px;height:28px"></div><h2>Bild wird geladen …</h2></div>';
+    } else if (this.session) {
       ovl.innerHTML = `<div><div class="spin" style="margin:0 auto 14px;width:28px;height:28px"></div><h2>Verbindung wird aufgebaut …</h2>
         <p>${d.consentRequired ? 'Am PC erscheint jetzt die Frage, ob du dich verbinden darfst. Die Person muss auf „Erlauben“ klicken.' : 'Einen Moment.'}</p></div>`;
     } else if (!d.screenOnline) {
@@ -1484,8 +1597,8 @@ class ScreenTab {
 
   // --- Eingaben ---
   pos(e) {
-    const r = this.img.getBoundingClientRect();
-    const nw = this.img.naturalWidth || r.width, nh = this.img.naturalHeight || r.height;
+    const r = this.cv.getBoundingClientRect();
+    const nw = this.cv.width || r.width, nh = this.cv.height || r.height;
     let w = r.width, h = r.height, ox = 0, oy = 0;
     if (this.fit) {
       const s = Math.min(r.width / nw, r.height / nh);
@@ -1514,7 +1627,7 @@ class ScreenTab {
     this.pressed.clear();
   }
   bindInput() {
-    const img = this.img, vw = this.viewer;
+    const img = this.cv, vw = this.viewer;
     let touch = null;
     img.addEventListener('pointermove', (e) => {
       if (e.pointerType !== 'mouse') return;

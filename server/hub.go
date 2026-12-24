@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -47,10 +48,32 @@ type ScreenSession struct {
 	Message    string
 	StartedAt  time.Time
 	W, H       int
-	frame      []byte
-	viewers    map[chan []byte]struct{}
+	Monitors   json.RawMessage // Bildschirme des PCs (vom Agent)
+	Monitor    string          // gerade übertragen: Monitor-ID oder "all"
+	viewers    map[*screenViewer]struct{}
 	lastViewer time.Time
+
+	// Damit neue Zuschauer sofort ein Bild haben: letztes Vollbild und alle Änderungen danach.
+	key        []byte
+	since      [][]byte
+	sinceBytes int
+	overflow   bool
+	lastKeyReq time.Time
 }
+
+// screenViewer: ein Browser, der zusieht. Bekommt die Pakete der Reihe nach; kommt er nicht
+// hinterher, wartet die Übertragung kurz (das bremst den PC passend ab), danach bekommt er
+// erst wieder ab dem nächsten Vollbild Pakete.
+type screenViewer struct {
+	ch      chan []byte
+	done    chan struct{}
+	once    sync.Once
+	needKey atomic.Bool
+}
+
+func (v *screenViewer) stop() { v.once.Do(func() { close(v.done) }) }
+
+const maxReplayBytes = 24 << 20
 
 func (s *ScreenSession) Info() map[string]any {
 	if s == nil {
@@ -59,6 +82,7 @@ func (s *ScreenSession) Info() map[string]any {
 	return map[string]any{
 		"id": s.ID, "state": s.State, "quality": s.Quality, "by": s.By, "message": s.Message,
 		"startedAt": s.StartedAt, "w": s.W, "h": s.H, "viewers": len(s.viewers),
+		"monitors": s.Monitors, "monitor": s.Monitor,
 	}
 }
 
@@ -236,7 +260,7 @@ func (h *Hub) StartSession(devID, quality, by string) (s map[string]any, isNew b
 	}
 	ss := &ScreenSession{
 		ID: randHex(8), DeviceID: devID, State: "requesting", Quality: quality, By: by,
-		StartedAt: time.Now(), viewers: map[chan []byte]struct{}{}, lastViewer: time.Now(),
+		StartedAt: time.Now(), viewers: map[*screenViewer]struct{}{}, lastViewer: time.Now(),
 	}
 	h.sessions[devID] = ss
 	return ss.Info(), true
@@ -249,7 +273,9 @@ func (h *Hub) SetQuality(devID, sessionID, q string) bool {
 	if s == nil || s.ID != sessionID {
 		return false
 	}
-	s.Quality = q
+	if q != "" {
+		s.Quality = q
+	}
 	return true
 }
 
@@ -258,8 +284,8 @@ func (h *Hub) endSessionLocked(devID string) {
 	if s == nil {
 		return
 	}
-	for ch := range s.viewers {
-		close(ch)
+	for v := range s.viewers {
+		v.stop()
 	}
 	s.viewers = nil
 	delete(h.sessions, devID)
@@ -276,7 +302,7 @@ func (h *Hub) EndSession(devID, sessionID string) bool {
 	return true
 }
 
-func (h *Hub) UpdateSession(devID, sessionID, state, msg string, w, hh int) (bool, map[string]any) {
+func (h *Hub) UpdateSession(devID, sessionID, state, msg string, w, hh int, monitors json.RawMessage, monitor string) (bool, map[string]any) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	s := h.sessions[devID]
@@ -286,6 +312,9 @@ func (h *Hub) UpdateSession(devID, sessionID, state, msg string, w, hh int) (boo
 	s.State, s.Message = state, msg
 	if w > 0 && hh > 0 {
 		s.W, s.H = w, hh
+	}
+	if len(monitors) > 0 {
+		s.Monitors, s.Monitor = monitors, monitor
 	}
 	return true, s.Info()
 }
@@ -299,13 +328,14 @@ func (h *Hub) ActiveSessionID(devID string) string {
 	return ""
 }
 
-// PushFrame verteilt ein neues Bild an alle Zuschauer. false = Sitzung gibt es nicht mehr.
-func (h *Hub) PushFrame(devID, sessionID string, frame []byte, w, hh int) (ok, becameActive bool) {
+// PushFrame verteilt ein Paket an alle Zuschauer. ok=false: Sitzung gibt es nicht mehr.
+// wantKey: ein Zuschauer braucht ein Vollbild (beim Agent anfordern).
+func (h *Hub) PushFrame(devID, sessionID string, pkt []byte, key bool, w, hh int) (ok, becameActive, wantKey bool) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	s := h.sessions[devID]
 	if s == nil || s.ID != sessionID {
-		return false, false
+		h.mu.Unlock()
+		return false, false, false
 	}
 	if s.State != "active" {
 		s.State, becameActive = "active", true
@@ -313,46 +343,93 @@ func (h *Hub) PushFrame(devID, sessionID string, frame []byte, w, hh int) (ok, b
 	if w > 0 && hh > 0 {
 		s.W, s.H = w, hh
 	}
-	s.frame = frame
-	for ch := range s.viewers {
-		select {
-		case ch <- frame:
-		default:
-			select {
-			case <-ch:
-			default:
-			}
-			select {
-			case ch <- frame:
-			default:
-			}
+	if key {
+		s.key, s.since, s.sinceBytes, s.overflow = pkt, nil, 0, false
+	} else if s.key != nil && !s.overflow {
+		s.since = append(s.since, pkt)
+		if s.sinceBytes += len(pkt); s.sinceBytes > maxReplayBytes {
+			s.since, s.sinceBytes, s.overflow = nil, 0, true
 		}
 	}
-	return true, becameActive
+	targets := make([]*screenViewer, 0, len(s.viewers))
+	for v := range s.viewers {
+		targets = append(targets, v)
+	}
+	h.mu.Unlock()
+
+	for _, v := range targets {
+		if !key && v.needKey.Load() {
+			continue
+		}
+		if key {
+			v.needKey.Store(false)
+		}
+		select {
+		case v.ch <- pkt:
+			continue
+		case <-v.done:
+			continue
+		default:
+		}
+		t := time.NewTimer(2 * time.Second)
+		select {
+		case v.ch <- pkt:
+		case <-v.done:
+		case <-t.C: // zu langsam: ab dem nächsten Vollbild weiter
+			v.needKey.Store(true)
+			wantKey = true
+		}
+		t.Stop()
+	}
+	return true, becameActive, wantKey && h.keyRequestAllowed(devID)
 }
 
-func (h *Hub) AddViewer(devID, sessionID string) (chan []byte, []byte, bool) {
+// keyRequestAllowed: höchstens ein Vollbild pro Sekunde anfordern.
+func (h *Hub) keyRequestAllowed(devID string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	s := h.sessions[devID]
+	if s == nil || time.Since(s.lastKeyReq) < time.Second {
+		return false
+	}
+	s.lastKeyReq = time.Now()
+	return true
+}
+
+// AddViewer meldet einen Zuschauer an. replay: Vollbild und Änderungen seither (sofort ein
+// aktuelles Bild); needKey: nicht vorhanden, beim Agent anfordern.
+func (h *Hub) AddViewer(devID, sessionID string) (v *screenViewer, replay [][]byte, needKey, ok bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	s := h.sessions[devID]
 	if s == nil || s.ID != sessionID {
-		return nil, nil, false
+		return nil, nil, false, false
 	}
-	ch := make(chan []byte, 1)
-	s.viewers[ch] = struct{}{}
+	v = &screenViewer{ch: make(chan []byte, 4), done: make(chan struct{})}
+	if s.key != nil && !s.overflow {
+		replay = append([][]byte{s.key}, s.since...)
+	} else {
+		v.needKey.Store(true)
+		needKey = time.Since(s.lastKeyReq) >= time.Second
+		if needKey {
+			s.lastKeyReq = time.Now()
+		}
+	}
+	s.viewers[v] = struct{}{}
 	s.lastViewer = time.Now()
-	return ch, s.frame, true
+	return v, replay, needKey, true
 }
 
-func (h *Hub) RemoveViewer(devID string, ch chan []byte) {
+func (h *Hub) RemoveViewer(devID string, v *screenViewer) {
+	v.stop()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	s := h.sessions[devID]
 	if s == nil || s.viewers == nil {
 		return
 	}
-	if _, ok := s.viewers[ch]; ok {
-		delete(s.viewers, ch)
+	if _, ok := s.viewers[v]; ok {
+		delete(s.viewers, v)
 		s.lastViewer = time.Now()
 	}
 }

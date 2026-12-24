@@ -30,7 +30,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -337,16 +336,14 @@ func (c *Client) postRaw(path string, body []byte) error {
 	return nil
 }
 
-func (c *Client) postFrame(session string, jpg []byte, w, h int) (int, error) {
+func (c *Client) postFrame(session string, pkt []byte) (int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	req, err := c.newReq(ctx, "POST", "/api/agent/frame?session="+session, bytes.NewReader(jpg))
+	req, err := c.newReq(ctx, "POST", "/api/agent/frame?session="+session, bytes.NewReader(pkt))
 	if err != nil {
 		return 0, err
 	}
-	req.Header.Set("Content-Type", "image/jpeg")
-	req.Header.Set("X-Width", strconv.Itoa(w))
-	req.Header.Set("X-Height", strconv.Itoa(h))
+	req.Header.Set("Content-Type", "application/x-nrmm-frame")
 	resp, err := c.stream.Do(req)
 	if err != nil {
 		return 0, err
@@ -700,7 +697,10 @@ type InputEvent struct {
 
 type screenSess struct {
 	id      string
-	quality atomic.Value
+	quality atomic.Value // "high" | "medium" | "low"
+	monitor atomic.Value // Monitor-ID oder "all"
+	needKey atomic.Bool  // nächstes Bild als Vollbild (neuer Zuschauer, Lücke)
+	changed atomic.Bool  // Einstellungen geändert
 	active  atomic.Bool
 	ctx     context.Context
 	cancel  context.CancelFunc
@@ -741,6 +741,7 @@ func runScreen() {
 			var m struct {
 				SessionID string `json:"sessionId"`
 				Quality   string `json:"quality"`
+				Monitor   string `json:"monitor"`
 				Consent   bool   `json:"consent"`
 				By        string `json:"by"`
 			}
@@ -752,6 +753,7 @@ func runScreen() {
 			ctx, cancel := context.WithCancel(context.Background())
 			s := &screenSess{id: m.SessionID, ctx: ctx, cancel: cancel}
 			s.quality.Store(m.Quality)
+			s.monitor.Store(m.Monitor)
 			cur = s
 			mu.Unlock()
 			go func() {
@@ -763,11 +765,25 @@ func runScreen() {
 				mu.Unlock()
 			}()
 		case "screen-config":
-			var m struct{ SessionID, Quality string }
+			var m struct{ SessionID, Quality, Monitor string }
 			json.Unmarshal(data, &m)
 			mu.Lock()
 			if cur != nil && cur.id == m.SessionID {
-				cur.quality.Store(m.Quality)
+				if m.Quality != "" {
+					cur.quality.Store(m.Quality)
+				}
+				if m.Monitor != "" {
+					cur.monitor.Store(m.Monitor)
+				}
+				cur.changed.Store(true)
+			}
+			mu.Unlock()
+		case "screen-key": // neuer Zuschauer oder Lücke: Vollbild schicken
+			var m struct{ SessionID string }
+			json.Unmarshal(data, &m)
+			mu.Lock()
+			if cur != nil && cur.id == m.SessionID {
+				cur.needKey.Store(true)
 			}
 			mu.Unlock()
 		case "screen-stop":
@@ -827,8 +843,11 @@ func runScreen() {
 }
 
 func runSession(c *Client, s *screenSess, consent bool, by string) {
+	var monitors []monitorInfo
+	curMon := ""
 	status := func(state, msg string, w, h int) {
-		c.postJSON("/api/agent/screen-status", map[string]any{"sessionId": s.id, "state": state, "message": msg, "w": w, "h": h}, nil)
+		c.postJSON("/api/agent/screen-status", map[string]any{"sessionId": s.id, "state": state, "message": msg, "w": w, "h": h,
+			"monitors": monitors, "monitor": curMon}, nil)
 	}
 	if consent {
 		logf("Frage Zustimmung für Bildschirm-Sitzung von %s", by)
@@ -855,18 +874,66 @@ func runSession(c *Client, s *screenSess, consent bool, by string) {
 		return
 	}
 	defer capt.Close()
-	w, h := capt.Size()
-	status("active", "", w, h)
-	s.active.Store(true)
-	logf("Bildschirm-Sitzung %s aktiv (%dx%d)", s.id, w, h)
 
-	var lastSent time.Time
-	fails := 0
+	// Hochladen läuft parallel zur Aufnahme: Während ein Bild unterwegs ist, wird das nächste
+	// schon aufgenommen und kodiert. Ist die Leitung langsamer, wartet die Aufnahme (höchstens ein
+	// Bild auf Vorrat) – Änderungen sammeln sich dann im nächsten Bild.
+	pkts := make(chan []byte, 1)
+	upDone := make(chan struct{})
+	go func() {
+		defer close(upDone)
+		for pkt := range pkts {
+			code, err := c.postFrame(s.id, pkt)
+			if err == nil && (code == 410 || code == 404 || code == 401) {
+				logf("Bildschirm-Sitzung %s vom Server beendet", s.id)
+				s.cancel()
+				continue
+			}
+			if err != nil || code >= 300 { // verloren: Zuschauer braucht ein Vollbild
+				s.needKey.Store(true)
+				time.Sleep(300 * time.Millisecond)
+			}
+		}
+	}()
+	defer func() { close(pkts); <-upDone }()
+
+	var (
+		enc       *screenEncoder
+		area      screenArea
+		buf       []byte
+		preset    screenPreset
+		lastCheck time.Time
+		lastKey   time.Time
+		idleSince = time.Now()
+		fails     int
+		active    bool
+	)
+	setup := func() {
+		q, _ := s.quality.Load().(string)
+		want, _ := s.monitor.Load().(string)
+		preset = presetFor(q)
+		monitors = capt.Monitors()
+		area, curMon = pickArea(monitors, capt.Virtual(), want)
+		capt.SetInputArea(area)
+		enc = newScreenEncoder(area.W, area.H, scaleFor(area.W, preset))
+		buf = make([]byte, area.W*area.H*4)
+		ow, oh := enc.outSize()
+		status("active", "", ow, oh)
+		logf("Bildschirm-Sitzung %s: %s (%d×%d → %d×%d)", s.id, curMon, area.W, area.H, ow, oh)
+	}
+	setup()
+	s.active.Store(true)
 	for s.ctx.Err() == nil {
 		t0 := time.Now()
-		q, _ := s.quality.Load().(string)
-		jpg, fw, fh, err := capt.Capture(q, time.Since(lastSent) > 2*time.Second)
-		if err != nil {
+		if s.changed.Swap(false) {
+			setup()
+		} else if t0.Sub(lastCheck) > 2*time.Second { // Monitor angesteckt, Auflösung geändert?
+			lastCheck = t0
+			if m := capt.Monitors(); !sameMonitors(m, monitors) {
+				setup()
+			}
+		}
+		if err := capt.Grab(area, buf); err != nil {
 			fails++
 			if fails == 1 || fails%50 == 0 {
 				logf("Aufnahme fehlgeschlagen: %v", err)
@@ -875,25 +942,42 @@ func runSession(c *Client, s *screenSess, consent bool, by string) {
 				status("error", "Bildschirm kann nicht aufgenommen werden: "+err.Error(), 0, 0)
 				return
 			}
-		} else {
-			fails = 0
+			sleepCtx(s.ctx, 100*time.Millisecond)
+			continue
 		}
-		if jpg != nil {
-			code, err := c.postFrame(s.id, jpg, fw, fh)
-			if err == nil && (code == 410 || code == 404 || code == 401) {
-				logf("Bildschirm-Sitzung %s vom Server beendet", s.id)
-				return
+		fails = 0
+		key := s.needKey.Swap(false) || t0.Sub(lastKey) > 60*time.Second
+		pkt := enc.next(buf, preset, key, t0)
+		if key {
+			lastKey = t0
+		}
+		active = pkt != nil
+		if active {
+			idleSince = t0
+			select {
+			case pkts <- pkt:
+			case <-s.ctx.Done():
 			}
-			lastSent = time.Now()
 		}
-		interval := map[string]time.Duration{"high": 70 * time.Millisecond, "low": 160 * time.Millisecond}[q]
-		if interval == 0 {
-			interval = 100 * time.Millisecond
+		// Bei Bewegung so oft wie die Stufe erlaubt, bei Ruhe seltener nachsehen (spart Strom).
+		wait := preset.interval
+		if !active {
+			wait = 66 * time.Millisecond
+			if time.Since(idleSince) > 3*time.Second {
+				wait = 120 * time.Millisecond
+			}
 		}
-		select {
-		case <-s.ctx.Done():
-		case <-time.After(interval - time.Since(t0)):
-		}
+		sleepCtx(s.ctx, wait-time.Since(t0))
+	}
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(d):
 	}
 }
 

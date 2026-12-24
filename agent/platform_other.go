@@ -335,49 +335,89 @@ func collectInventory() json.RawMessage {
 
 var simCursor struct {
 	sync.Mutex
-	x, y   float64
+	x, y   float64 // in Desktop-Pixeln
+	area   screenArea
 	clicks int
 	keys   int
 	text   string
 }
 
-type simCapturer struct{ start time.Time }
+// simMove: Mausposition (0..1 im übertragenen Bereich) → Desktop-Pixel.
+func simMove(nx, ny float64) {
+	a := simCursor.area
+	if a.W == 0 {
+		a = screenArea{0, 0, 1280, 720}
+	}
+	simCursor.x, simCursor.y = float64(a.X)+nx*float64(a.W-1), float64(a.Y)+ny*float64(a.H-1)
+}
 
-func newCapturer() (Capturer, error)    { return &simCapturer{start: time.Now()}, nil }
-func (s *simCapturer) Size() (int, int) { return 1280, 720 }
-func (s *simCapturer) Close()           {}
-func (s *simCapturer) Capture(q string, force bool) ([]byte, int, int, error) {
-	const w, h = 1280, 720
-	img := image.NewRGBA(image.Rect(0, 0, w, h))
+type simCapturer struct {
+	start time.Time
+	area  screenArea
+}
+
+// Simulierter PC mit zwei Bildschirmen: links 1280×720 (Hauptbildschirm), rechts 1024×768.
+var simMonitors = []monitorInfo{
+	{ID: `\\.\DISPLAY1`, Name: "Testbildschirm", X: 0, Y: 0, W: 1280, H: 720, Primary: true},
+	{ID: `\\.\DISPLAY2`, X: 1280, Y: 0, W: 1024, H: 768},
+}
+
+func newCapturer() (Capturer, error)           { return &simCapturer{start: time.Now()}, nil }
+func (s *simCapturer) Monitors() []monitorInfo { return append([]monitorInfo(nil), simMonitors...) }
+func (s *simCapturer) Virtual() screenArea     { return screenArea{0, 0, 2304, 768} }
+func (s *simCapturer) Close()                  {}
+func (s *simCapturer) SetInputArea(a screenArea) {
+	simCursor.Lock()
+	simCursor.area = a
+	simCursor.Unlock()
+}
+
+// Grab zeichnet den simulierten Desktop und schneidet den Bereich aus (BGRA).
+func (s *simCapturer) Grab(a screenArea, dst []byte) error {
+	vw, vh := 2304, 768
+	img := image.NewRGBA(image.Rect(0, 0, vw, vh))
 	t := time.Since(s.start).Seconds()
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
+	for y := 0; y < vh; y++ {
+		for x := 0; x < vw; x++ {
 			o := y*img.Stride + x*4
-			img.Pix[o] = uint8(30 + x*40/w)
-			img.Pix[o+1] = uint8(60 + y*60/h)
-			img.Pix[o+2] = 140
-			img.Pix[o+3] = 255
+			img.Pix[o], img.Pix[o+1], img.Pix[o+2], img.Pix[o+3] = uint8(30+x*40/vw), uint8(60+y*60/vh), 140, 255
 		}
 	}
-	// "Taskleiste"
-	fill(img, 0, h-48, w, h, color.RGBA{20, 22, 30, 255})
-	// wandernder Balken, damit man Bewegung sieht
-	bx := int((math.Sin(t)+1)/2*float64(w-200)) + 0
-	fill(img, bx, 80, bx+200, 110, color.RGBA{255, 255, 255, 200})
+	fill(img, 0, 720-48, 1280, 720, color.RGBA{20, 22, 30, 255}) // Taskleiste
+	// rechter Bildschirm: „Dokument“ mit Textzeilen
+	fill(img, 1280+80, 60, 1280+944, 740, color.RGBA{248, 248, 250, 255})
+	for i := 0; i < 26; i++ {
+		fill(img, 1280+120, 100+i*24, 1280+120+300+(i*97)%420, 110+i*24, color.RGBA{70, 74, 86, 255})
+	}
+	bx := int((math.Sin(t) + 1) / 2 * float64(1280-200)) // wandernder Balken links
+	fill(img, bx, 80, bx+200, 110, color.RGBA{255, 255, 255, 255})
 	simCursor.Lock()
-	cx, cy, clicks, keys := int(simCursor.x*w), int(simCursor.y*h), simCursor.clicks, simCursor.keys
+	cx, cy, clicks, keys := int(simCursor.x), int(simCursor.y), simCursor.clicks, simCursor.keys
 	simCursor.Unlock()
-	// Klicks und Tasten als Kästchen links unten
 	for i := 0; i < clicks%40; i++ {
-		fill(img, 10+i*14, h-38, 20+i*14, h-28, color.RGBA{80, 220, 120, 255})
+		fill(img, 10+i*14, 720-38, 20+i*14, 720-28, color.RGBA{80, 220, 120, 255})
 	}
 	for i := 0; i < keys%40; i++ {
-		fill(img, 10+i*14, h-20, 20+i*14, h-10, color.RGBA{250, 200, 60, 255})
+		fill(img, 10+i*14, 720-20, 20+i*14, 720-10, color.RGBA{250, 200, 60, 255})
 	}
-	// Mauszeiger
 	fill(img, cx-2, cy-12, cx+2, cy+12, color.RGBA{255, 60, 60, 255})
 	fill(img, cx-12, cy-2, cx+12, cy+2, color.RGBA{255, 60, 60, 255})
-	return encodeFrame(img, q), w, h, nil
+	if len(dst) < a.W*a.H*4 {
+		return fmt.Errorf("Puffer zu klein")
+	}
+	for y := 0; y < a.H; y++ {
+		for x := 0; x < a.W; x++ {
+			sx, sy := a.X+x, a.Y+y
+			d := dst[(y*a.W+x)*4:]
+			if sx < 0 || sy < 0 || sx >= vw || sy >= vh {
+				d[0], d[1], d[2], d[3] = 0, 0, 0, 255
+				continue
+			}
+			p := img.Pix[sy*img.Stride+sx*4:]
+			d[0], d[1], d[2], d[3] = p[2], p[1], p[0], 255
+		}
+	}
+	return nil
 }
 
 func fill(img *image.RGBA, x0, y0, x1, y1 int, c color.RGBA) {
@@ -394,9 +434,9 @@ func applyInput(e InputEvent) {
 	defer simCursor.Unlock()
 	switch e.T {
 	case "m", "w":
-		simCursor.x, simCursor.y = e.X, e.Y
+		simMove(e.X, e.Y)
 	case "b":
-		simCursor.x, simCursor.y = e.X, e.Y
+		simMove(e.X, e.Y)
 		if e.D {
 			simCursor.clicks++
 		}

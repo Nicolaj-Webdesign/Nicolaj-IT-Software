@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bytes"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"image/jpeg"
 	"io"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -383,11 +386,13 @@ func (a *App) checkSecurityAlerts(r *http.Request, devID, name string, oldInv, n
 
 func (a *App) agentScreenStatus(w http.ResponseWriter, r *http.Request, devID, role string) {
 	var req struct {
-		SessionID string `json:"sessionId"`
-		State     string `json:"state"`
-		Message   string `json:"message"`
-		W         int    `json:"w"`
-		H         int    `json:"h"`
+		SessionID string          `json:"sessionId"`
+		State     string          `json:"state"`
+		Message   string          `json:"message"`
+		W         int             `json:"w"`
+		H         int             `json:"h"`
+		Monitors  json.RawMessage `json:"monitors"`
+		Monitor   string          `json:"monitor"`
 	}
 	if !readJSON(w, r, &req, 8192) {
 		return
@@ -398,7 +403,14 @@ func (a *App) agentScreenStatus(w http.ResponseWriter, r *http.Request, devID, r
 	}
 	switch req.State {
 	case "active":
-		ok, info := a.hub.UpdateSession(devID, req.SessionID, "active", req.Message, req.W, req.H)
+		mons := req.Monitors
+		if len(mons) > 8192 || !json.Valid(mons) || string(mons) == "null" {
+			mons = nil
+		}
+		if !validMonitor(req.Monitor) {
+			req.Monitor = ""
+		}
+		ok, info := a.hub.UpdateSession(devID, req.SessionID, "active", req.Message, req.W, req.H, mons, req.Monitor)
 		if !ok {
 			writeErr(w, 410, "Sitzung beendet.")
 			return
@@ -427,17 +439,24 @@ func (a *App) agentFrame(w http.ResponseWriter, r *http.Request, devID, role str
 		writeErr(w, 403, "Nicht erlaubt.")
 		return
 	}
-	frame, err := io.ReadAll(io.LimitReader(r.Body, 12<<20))
-	if err != nil || len(frame) < 4 {
+	body, err := io.ReadAll(io.LimitReader(r.Body, 24<<20))
+	if err != nil || len(body) < 4 {
 		writeErr(w, 400, "Kein Bild.")
 		return
 	}
-	wd, _ := strconv.Atoi(r.Header.Get("X-Width"))
-	ht, _ := strconv.Atoi(r.Header.Get("X-Height"))
-	ok, became := a.hub.PushFrame(devID, r.URL.Query().Get("session"), frame, wd, ht)
+	pkt, key, wd, ht, err := framePacket(body, r.Header.Get("Content-Type"))
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	sid := r.URL.Query().Get("session")
+	ok, became, wantKey := a.hub.PushFrame(devID, sid, pkt, key, wd, ht)
 	if !ok {
 		writeErr(w, 410, "Sitzung beendet.")
 		return
+	}
+	if wantKey {
+		a.hub.SendToAgent(devID, "screen", "screen-key", map[string]any{"sessionId": sid})
 	}
 	if became {
 		a.hub.Broadcast("screen", map[string]any{"deviceId": devID, "session": a.hub.Session(devID)})
@@ -467,4 +486,31 @@ func (a *App) agentGoodbye(w http.ResponseWriter, r *http.Request, devID, role s
 		a.hub.DropDevice(devID)
 		a.hub.Broadcast("device-removed", map[string]any{"id": devID})
 	}()
+}
+
+// framePacket prüft ein Paket vom Agent. Ältere Agents schicken ein ganzes JPEG – das wird in ein
+// Vollbild-Paket verpackt, damit der Browser nur ein Format kennen muss.
+func framePacket(body []byte, ctype string) (pkt []byte, key bool, w, h int, err error) {
+	le := binary.LittleEndian
+	if strings.HasPrefix(ctype, "application/x-nrmm-frame") {
+		if len(body) < 16 || string(body[:4]) != "NRF1" {
+			return nil, false, 0, 0, errors.New("Ungültiges Bildpaket.")
+		}
+		return body, body[4]&1 != 0, int(le.Uint16(body[6:])), int(le.Uint16(body[8:])), nil
+	}
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(body))
+	if err != nil || cfg.Width > 65535 || cfg.Height > 65535 {
+		return nil, false, 0, 0, errors.New("Kein Bild.")
+	}
+	out := make([]byte, 32, 32+len(body))
+	copy(out, "NRF1")
+	out[4] = 1
+	le.PutUint16(out[6:], uint16(cfg.Width))
+	le.PutUint16(out[8:], uint16(cfg.Height))
+	le.PutUint16(out[10:], 1)
+	le.PutUint16(out[20:], uint16(cfg.Width))
+	le.PutUint16(out[22:], uint16(cfg.Height))
+	out[24] = 1
+	le.PutUint32(out[28:], uint32(len(body)))
+	return append(out, body...), true, cfg.Width, cfg.Height, nil
 }

@@ -7,6 +7,9 @@ Eigene Fernwartungs-Software (RMM) für Nicolaj Webdesign – wie NinjaOne, Intu
 - **PC-ID für jeden PC** – 9 Ziffern wie bei TeamViewer (z. B. `482 177 351`). Steht im Dashboard (Suche danach möglich) und auf dem PC im Startmenü unter **„Nicolaj Fernwartung“** – so kann dir Oma am Telefon sagen, welcher PC es ist.
 
 - **Bildschirm sehen und steuern** – Maus, Tastatur, Sondertasten, Text tippen lassen, Vollbild. Auch vom Handy aus.
+  - **Flüssig und scharf:** Übertragen werden nur die Stellen, die sich ändern (bis 30 Bilder/s). Beim Scrollen oder bei Videos etwas stärker komprimiert, sobald Ruhe ist, werden genau diese Stellen scharf nachgeladen. Volle Auflösung, mehrere Prozessorkerne kodieren gleichzeitig.
+  - **Bildschirm wählen:** Bei mehreren Monitoren nur einen davon oder alle zusammen anzeigen (Standard: Hauptbildschirm). Die Auswahl wird pro PC gemerkt.
+  - Live-Anzeige von Bildern/s, Datenrate und Auflösung; ein ruhiger Bildschirm braucht fast keine Daten.
 - **Benutzer verwalten** wie im Active Directory, nur lokal: anlegen, Passwort zurücksetzen, sperren/entsperren, Admin-Rechte geben/nehmen, löschen
 - **Software** installieren, aktualisieren, deinstallieren (über winget), mit Schnellauswahl für Chrome, Firefox, VLC, LibreOffice …
 - **Neustart / Herunterfahren / Sperren / Nachricht** an die Person am PC

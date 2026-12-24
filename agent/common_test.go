@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
-	"image"
 	"os"
 	"path/filepath"
 	"testing"
@@ -83,18 +82,6 @@ func TestPayloadRoundtrip(t *testing.T) {
 	os.WriteFile(plain, exe, 0o644)
 	if got, _, _ := readPayload(plain); got != nil {
 		t.Errorf("ohne Payload sollte nil kommen")
-	}
-}
-
-func TestScaleAndEncode(t *testing.T) {
-	img := image.NewRGBA(image.Rect(0, 0, 3000, 1500))
-	for i := range img.Pix {
-		img.Pix[i] = byte(i)
-	}
-	jpg := encodeFrame(img, "low")
-	cfg, _, err := image.DecodeConfig(bytes.NewReader(jpg))
-	if err != nil || cfg.Width != 1280 || cfg.Height != 640 {
-		t.Errorf("Größe falsch: %v %v", cfg, err)
 	}
 }
 

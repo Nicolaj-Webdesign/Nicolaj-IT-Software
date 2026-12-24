@@ -1,85 +1,20 @@
 package main
 
 import (
-	"bytes"
-	"image"
-	"image/jpeg"
 	"regexp"
 	"strings"
 )
 
-// Capturer nimmt den Bildschirm auf. Capture liefert nil, wenn sich nichts geändert hat
-// (außer force ist gesetzt) – so wird bei ruhigem Bildschirm kaum Leistung verbraucht.
+// Capturer nimmt den Bildschirm auf: einen Monitor oder alle zusammen.
 type Capturer interface {
-	Capture(quality string, force bool) (jpg []byte, w, h int, err error)
-	Size() (int, int)
+	Monitors() []monitorInfo             // angeschlossene Bildschirme (links nach rechts)
+	Virtual() screenArea                 // alle Bildschirme zusammen
+	Grab(a screenArea, dst []byte) error // Pixel des Bereichs (BGRA, von oben nach unten)
+	SetInputArea(a screenArea)           // Mauskoordinaten beziehen sich auf diesen Bereich
 	Close()
 }
 
 type closer interface{ Close() }
-
-// ---------- Bildkodierung ----------
-
-var qualityPresets = map[string]struct{ maxW, q int }{
-	"high":   {2560, 80},
-	"medium": {1920, 62},
-	"low":    {1280, 45},
-}
-
-func encodeFrame(img *image.RGBA, quality string) []byte {
-	p, ok := qualityPresets[quality]
-	if !ok {
-		p = qualityPresets["medium"]
-	}
-	b := img.Bounds()
-	if b.Dx() > p.maxW {
-		nh := b.Dy() * p.maxW / b.Dx()
-		img = scaleBox(img, p.maxW, nh)
-	}
-	var buf bytes.Buffer
-	jpeg.Encode(&buf, img, &jpeg.Options{Quality: p.q})
-	return buf.Bytes()
-}
-
-// scaleBox verkleinert ein Bild (Mittelwert über die Quellpixel – gut lesbarer Text).
-func scaleBox(src *image.RGBA, dw, dh int) *image.RGBA {
-	sw, sh := src.Bounds().Dx(), src.Bounds().Dy()
-	dst := image.NewRGBA(image.Rect(0, 0, dw, dh))
-	for dy := 0; dy < dh; dy++ {
-		y0, y1 := dy*sh/dh, (dy+1)*sh/dh
-		if y1 <= y0 {
-			y1 = y0 + 1
-		}
-		for dx := 0; dx < dw; dx++ {
-			x0, x1 := dx*sw/dw, (dx+1)*sw/dw
-			if x1 <= x0 {
-				x1 = x0 + 1
-			}
-			var r, g, bl, n uint32
-			for y := y0; y < y1; y++ {
-				row := src.Pix[y*src.Stride:]
-				for x := x0; x < x1; x++ {
-					i := x * 4
-					r += uint32(row[i])
-					g += uint32(row[i+1])
-					bl += uint32(row[i+2])
-					n++
-				}
-			}
-			o := dy*dst.Stride + dx*4
-			dst.Pix[o], dst.Pix[o+1], dst.Pix[o+2], dst.Pix[o+3] = uint8(r/n), uint8(g/n), uint8(bl/n), 255
-		}
-	}
-	return dst
-}
-
-// bgraToRGBA wandelt Windows-Pixel (BGRA) in ein Go-Bild um.
-func bgraToRGBA(src []byte, dst *image.RGBA) {
-	p := dst.Pix
-	for i := 0; i+3 < len(src) && i+3 < len(p); i += 4 {
-		p[i], p[i+1], p[i+2], p[i+3] = src[i+2], src[i+1], src[i], 255
-	}
-}
 
 // ---------- winget-Ausgabe ----------
 

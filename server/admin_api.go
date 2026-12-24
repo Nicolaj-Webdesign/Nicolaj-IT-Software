@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -282,12 +283,31 @@ func (a *App) apiCancelCommand(w http.ResponseWriter, r *http.Request, user stri
 
 var qualities = map[string]bool{"high": true, "medium": true, "low": true}
 
+// validMonitor: "all" oder ein Windows-Gerätename wie \\.\DISPLAY1.
+func validMonitor(m string) bool {
+	if m == "all" {
+		return true
+	}
+	if m == "" || len(m) > 64 {
+		return false
+	}
+	for _, c := range m {
+		if c < 32 || c == 127 {
+			return false
+		}
+	}
+	return true
+}
+
 func (a *App) apiScreenStart(w http.ResponseWriter, r *http.Request, user string) {
 	devID := r.PathValue("id")
-	var req struct{ Quality string }
+	var req struct{ Quality, Monitor string }
 	readJSON(w, r, &req, 1024)
 	if !qualities[req.Quality] {
 		req.Quality = "medium"
+	}
+	if !validMonitor(req.Monitor) {
+		req.Monitor = ""
 	}
 	var consent, exists, pending bool
 	a.store.View(func(d *DBData) {
@@ -310,7 +330,7 @@ func (a *App) apiScreenStart(w http.ResponseWriter, r *http.Request, user string
 	info, isNew := a.hub.StartSession(devID, req.Quality, user)
 	if isNew {
 		a.hub.SendToAgent(devID, "screen", "screen-start", map[string]any{
-			"sessionId": info["id"], "quality": req.Quality, "consent": consent, "by": user,
+			"sessionId": info["id"], "quality": req.Quality, "monitor": req.Monitor, "consent": consent, "by": user,
 		})
 		a.audit(r, user, devID, "Bildschirm-Sitzung gestartet", map[bool]string{true: "mit Zustimmungsabfrage", false: "ohne Zustimmungsabfrage"}[consent])
 		a.hub.Broadcast("screen", map[string]any{"deviceId": devID, "session": info})
@@ -330,15 +350,19 @@ func (a *App) apiScreenStop(w http.ResponseWriter, r *http.Request, user string)
 
 func (a *App) apiScreenConfig(w http.ResponseWriter, r *http.Request, user string) {
 	devID := r.PathValue("id")
-	var req struct{ SessionID, Quality string }
+	var req struct{ SessionID, Quality, Monitor string }
 	if !readJSON(w, r, &req, 1024) {
 		return
 	}
-	if !qualities[req.Quality] || !a.hub.SetQuality(devID, req.SessionID, req.Quality) {
+	if (req.Quality != "" && !qualities[req.Quality]) || (req.Monitor != "" && !validMonitor(req.Monitor)) || (req.Quality == "" && req.Monitor == "") {
+		writeErr(w, 400, "Ungültige Einstellung.")
+		return
+	}
+	if !a.hub.SetQuality(devID, req.SessionID, req.Quality) { // leer: nur prüfen
 		writeErr(w, 409, "Keine laufende Sitzung.")
 		return
 	}
-	a.hub.SendToAgent(devID, "screen", "screen-config", map[string]any{"sessionId": req.SessionID, "quality": req.Quality})
+	a.hub.SendToAgent(devID, "screen", "screen-config", map[string]any{"sessionId": req.SessionID, "quality": req.Quality, "monitor": req.Monitor})
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -396,42 +420,72 @@ func (a *App) apiScreenInput(w http.ResponseWriter, r *http.Request, user string
 }
 
 // apiScreenStream liefert das Live-Bild als MJPEG – jeder Browser zeigt das direkt in einem <img> an.
-func (a *App) apiScreenStream(w http.ResponseWriter, r *http.Request, user string) {
+// apiScreenLive: Pakete der Bildschirmübertragung, je mit 4 Byte Länge davor. Der Browser
+// setzt daraus das Bild zusammen (nur geänderte Bereiche werden übertragen).
+func (a *App) apiScreenLive(w http.ResponseWriter, r *http.Request, user string) {
 	devID := r.PathValue("id")
-	ch, first, ok := a.hub.AddViewer(devID, r.URL.Query().Get("session"))
+	sid := r.URL.Query().Get("session")
+	v, replay, needKey, ok := a.hub.AddViewer(devID, sid)
 	if !ok {
 		writeErr(w, 404, "Keine Sitzung.")
 		return
 	}
-	defer a.hub.RemoveViewer(devID, ch)
+	defer a.hub.RemoveViewer(devID, v)
+	if needKey {
+		a.hub.SendToAgent(devID, "screen", "screen-key", map[string]any{"sessionId": sid})
+	}
 	fl, _ := w.(http.Flusher)
-	w.Header().Set("Content-Type", "multipart/x-mixed-replace; boundary=nrmmframe")
-	w.Header().Set("Cache-Control", "no-store")
+	h := w.Header()
+	h.Set("Content-Type", "application/octet-stream")
+	h.Set("Cache-Control", "no-store, no-transform")
+	h.Set("X-Accel-Buffering", "no") // Proxys sollen nicht puffern
 	w.WriteHeader(200)
-	send := func(f []byte) bool {
-		if _, err := fmt.Fprintf(w, "--nrmmframe\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n", len(f)); err != nil {
+	var lenBuf [4]byte
+	write := func(p []byte) bool {
+		binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(p)))
+		if _, err := w.Write(lenBuf[:]); err != nil {
 			return false
 		}
-		if _, err := w.Write(f); err != nil {
-			return false
-		}
-		if _, err := io.WriteString(w, "\r\n"); err != nil {
-			return false
-		}
+		_, err := w.Write(p)
+		return err == nil
+	}
+	flush := func() {
 		if fl != nil {
 			fl.Flush()
 		}
-		return true
 	}
-	if len(first) > 0 && !send(first) {
-		return
+	for _, p := range replay {
+		if !write(p) {
+			return
+		}
 	}
+	flush()
+	ping := time.NewTicker(15 * time.Second) // hält Proxys wach (leeres Paket)
+	defer ping.Stop()
 	for {
 		select {
-		case f, ok := <-ch:
-			if !ok || !send(f) {
+		case p := <-v.ch:
+			if !write(p) {
 				return
 			}
+			for more := true; more; { // was schon wartet, gleich mitschicken
+				select {
+				case p := <-v.ch:
+					if !write(p) {
+						return
+					}
+				default:
+					more = false
+				}
+			}
+			flush()
+		case <-ping.C:
+			if !write(nil) {
+				return
+			}
+			flush()
+		case <-v.done:
+			return
 		case <-r.Context().Done():
 			return
 		}

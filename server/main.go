@@ -307,7 +307,7 @@ func (a *App) routes() *http.ServeMux {
 	m.HandleFunc("POST /api/devices/{id}/screen/stop", a.admin(a.apiScreenStop))
 	m.HandleFunc("POST /api/devices/{id}/screen/config", a.admin(a.apiScreenConfig))
 	m.HandleFunc("POST /api/devices/{id}/screen/input", a.admin(a.apiScreenInput))
-	m.HandleFunc("GET /api/devices/{id}/screen/stream", a.admin(a.apiScreenStream))
+	m.HandleFunc("GET /api/devices/{id}/screen/live", a.admin(a.apiScreenLive))
 	m.HandleFunc("GET /api/enroll-codes", a.admin(a.apiEnrollCodes))
 	m.HandleFunc("POST /api/enroll-codes", a.admin(a.apiCreateEnrollCode))
 	m.HandleFunc("DELETE /api/enroll-codes/{code}", a.admin(a.apiDeleteEnrollCode))
